@@ -155,6 +155,12 @@ using namespace llvm;
 
 namespace llvm {
 
+static cl::opt<bool>
+    SLPAfterUnroll("slp-after-unroll", cl::init(false),
+                            cl::Hidden,
+                            cl::desc("Enable SLP vectorization after loop unrolling"));
+
+
 static cl::opt<InliningAdvisorMode> UseInlineAdvisor(
     "enable-ml-inliner", cl::init(InliningAdvisorMode::Default), cl::Hidden,
     cl::desc("Enable ML policy for inliner. Currently trained for -Oz only"),
@@ -1443,6 +1449,9 @@ void PassBuilder::addVectorPasses(OptimizationLevel Level,
     // or SimplifyCFG passes scheduled after us, that would cleanup
     // the CFG mess this may created if allowed to modify CFG, so forbid that.
     FPM.addPass(SROAPass(SROAOptions::PreserveCFG));
+    if (SLPAfterUnroll){
+      FPM.addPass(SLPVectorizerPass());
+    }
   }
 
   FPM.addPass(InferAlignmentPass());

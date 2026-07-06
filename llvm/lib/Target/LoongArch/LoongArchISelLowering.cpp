@@ -2355,6 +2355,154 @@ static SDValue lowerVECTOR_SHUFFLE_XVPERM(const SDLoc &DL, ArrayRef<int> Mask,
   return DAG.getNode(LoongArchISD::XVPERM, DL, VT, V1, MaskVec);
 }
 
+/// Lower a two-vector 256-bit shuffle (v8i32/v8f32) using at most two
+/// XVPERM.W (single-input lane rebalancing) followed by one XVSHUF.W
+/// (in-lane merge of two inputs).
+///
+/// The 256-bit register is treated as two 128-bit lanes:
+///   - Low  lane: element indices [0, HalfSize)
+///   - High lane: element indices [HalfSize, NumElts)
+///
+/// XVSHUF.W can only pick the low-lane result from {V1'.low, V2'.low} and the
+/// high-lane result from {V1'.high, V2'.high}. So we use XVPERM.W on V1 and V2
+/// to migrate elements across lanes such that each output lane's required
+/// elements are all present in the corresponding input lanes of V1' and V2'.
+///
+/// For each input vector we build an XVPERM.W mask:
+///   - For each lane of the result, collect the set of source elements (from
+///     that input) required by the result positions in that lane.
+///   - Pack those source elements into the matching lane of the XVPERM mask.
+///   - Any unused slots are filled with a don't-care (we use 0).
+///
+/// If any lane needs more than `HalfSize` elements from a single input, the
+/// shuffle cannot be lowered this way and SDValue() is returned.
+static SDValue lowerVECTOR_SHUFFLE_XVPERM_XVSHUF(const SDLoc &DL,
+                                                 ArrayRef<int> Mask, MVT VT,
+                                                 SDValue V1, SDValue V2,
+                                                 SelectionDAG &DAG,
+                                                 const LoongArchSubtarget &Subtarget) {
+  // Only v8i32 / v8f32: XVPERM.W and XVSHUF.W operate on 32-bit elements.
+  if (Mask.size() != 8 || (VT != MVT::v8i32 && VT != MVT::v8f32))
+    return SDValue();
+
+  const unsigned NumElts = 8;
+  const unsigned HalfSize = 4;
+
+  // perm1[i] / perm2[i]: element index (in the original V1 / V2) to place at
+  // position i of V1' / V2'. A value of -1 means "don't care".
+  int Perm1[NumElts];
+  int Perm2[NumElts];
+  std::fill(Perm1, Perm1 + NumElts, -1);
+  std::fill(Perm2, Perm2 + NumElts, -1);
+
+  // For each lane, track how many slots have been filled in V1' / V2'.
+  unsigned Fill1[2] = {0, 0};
+  unsigned Fill2[2] = {0, 0};
+
+  // shuf[i]: index into the concatenated pool used by XVSHUF.W.
+  // We invoke VSHUF as (ShufMask, NewV2, NewV1), so within each lane the pool
+  // is {NewV2.lane, NewV1.lane}: indices [0, HalfSize) select NewV2 and
+  // indices [HalfSize, NumElts) select NewV1.
+  int Shuf[NumElts];
+  std::fill(Shuf, Shuf + NumElts, -1);
+
+  for (unsigned i = 0; i < NumElts; ++i) {
+    int M = Mask[i];
+    if (M < 0) {
+      // Undef result element; leave Shuf[i] as -1 (encoded as 0 later).
+      continue;
+    }
+
+    unsigned Lane = i / HalfSize; // 0 = low, 1 = high
+    unsigned SlotBase = Lane * HalfSize;
+
+    bool FromV1 = ((unsigned)M < NumElts);
+    int SrcIdx = FromV1 ? M : (M - NumElts);
+
+    // Pick which permute target and fill counter to use.
+    int *Perm = FromV1 ? Perm1 : Perm2;
+    unsigned &Fill = FromV1 ? Fill1[Lane] : Fill2[Lane];
+
+    // Search whether SrcIdx is already placed in this lane of the target.
+    int ExistingPos = -1;
+    for (unsigned k = 0; k < Fill; ++k) {
+      if (Perm[SlotBase + k] == SrcIdx) {
+        ExistingPos = k;
+        break;
+      }
+    }
+
+    int LocalPos;
+    if (ExistingPos >= 0) {
+      LocalPos = ExistingPos;
+    } else {
+      if (Fill >= HalfSize)
+        return SDValue(); // This lane is over-subscribed for this input.
+      LocalPos = Fill;
+      Perm[SlotBase + Fill] = SrcIdx;
+      ++Fill;
+    }
+
+    // XVSHUF.W concatenates as {xj.low, xk.low} within each lane. We pass
+    // (ShufMask, NewV2, NewV1) to the VSHUF node, so NewV2 occupies the low
+    // half of the pool (indices [0, HalfSize)) and NewV1 occupies the high
+    // half (indices [HalfSize, NumElts)).
+    Shuf[i] = FromV1 ? (LocalPos + HalfSize) : LocalPos;
+  }
+
+  // Fill don't-care slots with index 0 to produce a valid XVPERM mask.
+  for (unsigned i = 0; i < NumElts; ++i) {
+    if (Perm1[i] < 0)
+      Perm1[i] = 0;
+    if (Perm2[i] < 0)
+      Perm2[i] = 0;
+    if (Shuf[i] < 0)
+      Shuf[i] = 0;
+  }
+
+  // Check whether the XVPERM steps are no-ops (identity permutation). When
+  // both are identity we skip directly to a single XVSHUF.W; when one is
+  // identity we emit just one XVPERM.W.
+  auto IsIdentity = [](const int (&P)[NumElts]) {
+    for (unsigned i = 0; i < NumElts; ++i)
+      if (P[i] != (int)i)
+        return false;
+    return true;
+  };
+
+  MVT MaskVT = MVT::v8i32;
+  MVT GRLenVT = Subtarget.getGRLenVT();
+
+  auto BuildPermMask = [&](const int (&P)[NumElts]) {
+    SmallVector<SDValue, NumElts> Ops;
+    for (unsigned i = 0; i < NumElts; ++i)
+      Ops.push_back(DAG.getConstant(P[i], DL, GRLenVT));
+    return DAG.getBuildVector(MaskVT, DL, Ops);
+  };
+
+  SDValue NewV1 = V1;
+  SDValue NewV2 = V2;
+
+  if (!IsIdentity(Perm1))
+    NewV1 = DAG.getNode(LoongArchISD::XVPERM, DL, VT, V1, BuildPermMask(Perm1));
+
+  if (!IsIdentity(Perm2))
+    NewV2 = DAG.getNode(LoongArchISD::XVPERM, DL, VT, V2, BuildPermMask(Perm2));
+
+  // Build the XVSHUF.W index vector.
+  SmallVector<SDValue, NumElts> ShufOps;
+  for (unsigned i = 0; i < NumElts; ++i)
+    ShufOps.push_back(DAG.getConstant(Shuf[i], DL, GRLenVT));
+  SDValue ShufMask = DAG.getBuildVector(MaskVT, DL, ShufOps);
+
+  // VSHUF node signature is (Mask, xj, xk) corresponding to hardware
+  // `xvshuf.w xd, xj, xk` where vec0 = {xj.low, xk.low}. We pass NewV2 as xj
+  // and NewV1 as xk so that the pool is {V2'.low, V1'.low} as expected by the
+  // Shuf[] encoding above.
+  // return DAG.getNode(LoongArchISD::VSHUF, DL, VT, ShufMask, NewV2, NewV1);
+  return DAG.getNode(LoongArchISD::VSHUF, DL, VT, ShufMask, NewV1, NewV2);
+}
+
 /// Lower VECTOR_SHUFFLE into XVPACKEV (if possible).
 static SDValue lowerVECTOR_SHUFFLE_XVPACKEV(const SDLoc &DL, ArrayRef<int> Mask,
                                             MVT VT, SDValue V1, SDValue V2,
@@ -2866,6 +3014,14 @@ static SDValue lower256BitShuffle(const SDLoc &DL, ArrayRef<int> Mask, MVT VT,
   if (SDValue NewShuffle = widenShuffleMask(DL, NewMask, VT, V1, V2, DAG))
     return NewShuffle;
   if ((Result = lowerVECTOR_SHUFFLE_XVSHUF(DL, NewMask, VT, V1, V2, DAG)))
+    return Result;
+
+  // Generic two-vector v8i32 / v8f32 lowering using XVPERM.W + XVSHUF.W.
+  // Handles arbitrary cross-vector shuffles (e.g. sliding-window style masks
+  // like <7,8,9,10,11,12,13,14>) that no earlier pattern matches. Acts as the
+  // final fallback before giving up.
+  if ((Result = lowerVECTOR_SHUFFLE_XVPERM_XVSHUF(DL, Mask, VT, V1, V2, DAG,
+                                                  Subtarget)))
     return Result;
 
   return SDValue();
