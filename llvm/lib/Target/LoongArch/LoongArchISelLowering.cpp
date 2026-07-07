@@ -448,6 +448,12 @@ LoongArchTargetLowering::LoongArchTargetLowering(const TargetMachine &TM,
       setOperationAction({ISD::SINT_TO_FP, ISD::UINT_TO_FP}, VT, Legal);
       setOperationAction({ISD::FP_TO_SINT, ISD::FP_TO_UINT}, VT, Legal);
     }
+    // Lower vector TRUNCATE of <4 x i64> -> <4 x i32> via a single XVPERM.W.
+    // The default legalization unrolls this into four xvpickve2gr.d +
+    // vinsgr2vr.w pairs going through a GPR. XVPERM.W can pick any word from
+    // the 256-bit source in one instruction; feeding the constant index
+    // <0, 2, 4, 6, ...> selects the low word of every 64-bit element.
+    setOperationAction(ISD::TRUNCATE, MVT::v4i32, Custom);
     for (MVT VT : {MVT::v8f32, MVT::v4f64}) {
       setOperationAction({ISD::FADD, ISD::FSUB}, VT, Legal);
       setOperationAction({ISD::FMUL, ISD::FDIV}, VT, Legal);
@@ -579,6 +585,8 @@ SDValue LoongArchTargetLowering::LowerOperation(SDValue Op,
     return lowerVECTOR_SHUFFLE(Op, DAG);
   case ISD::BITREVERSE:
     return lowerBITREVERSE(Op, DAG);
+  case ISD::TRUNCATE:
+    return lowerTRUNCATE(Op, DAG);
   case ISD::SCALAR_TO_VECTOR:
     return lowerSCALAR_TO_VECTOR(Op, DAG);
   case ISD::PREFETCH:
@@ -1270,6 +1278,61 @@ LoongArchTargetLowering::lowerSCALAR_TO_VECTOR(SDValue Op,
   SDValue Idx = DAG.getConstant(0, DL, Subtarget.getGRLenVT());
 
   return DAG.getNode(ISD::INSERT_VECTOR_ELT, DL, OpVT, Vector, Val, Idx);
+}
+
+// Lower vector TRUNCATE of <4 x i64> -> <4 x i32> using a single XVPERM.W.
+//
+// Viewing the 256-bit source as 8 x 32-bit words, each 64-bit element occupies
+// two consecutive words and only the low word is the truncation result:
+//   [d0_lo, d0_hi, d1_lo, d1_hi, d2_lo, d2_hi, d3_lo, d3_hi]
+// We want {d0_lo, d1_lo, d2_lo, d3_lo} packed into the low 128 bits.
+//
+// XVPERM.W xd, xj, xk gathers 32-bit words from xj according to xk:
+//   xd.word[i] = xj.word[xk.word[i] & 7]
+// Unlike XVSHUF.W, XVPERM.W indexes the *entire* 256-bit source, so a single
+// instruction with constant index <0, 2, 4, 6, ...> gathers every low word.
+// We then take the low 128 bits as the <4 x i32> result.
+SDValue LoongArchTargetLowering::lowerTRUNCATE(SDValue Op,
+                                               SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  MVT ResVT = Op->getSimpleValueType(0);
+  SDValue In = Op.getOperand(0);
+  EVT InVT = In.getValueType();
+
+  // Only handle <4 x i64> -> <4 x i32> with a 256-bit LASX source.
+  if (InVT.getVectorElementType() != MVT::i64 || ResVT != MVT::v4i32 ||
+      InVT.getSizeInBits() != 256)
+    return SDValue();
+
+  // Skip comparison-mask sources: their meaningful bits live in the *high*
+  // word of each lane (xvfcmp sign-extends i1 across 64 bits), so gathering
+  // the low word would be wrong. Let the default legalization handle them.
+  SDValue S = In;
+  while (S.getOpcode() == ISD::BITCAST || S.getOpcode() == ISD::TRUNCATE ||
+         S.getOpcode() == ISD::SIGN_EXTEND || S.getOpcode() == ISD::ZERO_EXTEND)
+    S = S.getOperand(0);
+  if (S.getOpcode() == ISD::SETCC)
+    return SDValue();
+
+  // Treat the source as a 256-bit v8i32 so XVPERM.W can address individual
+  // words across both 128-bit lanes.
+  SDValue InI32 = DAG.getBitcast(MVT::v8i32, In);
+
+  // Index <0, 2, 4, 6, 0, 0, 0, 0>: positions 0-3 select the low word of each
+  // 64-bit element (the truncation result); positions 4-7 are don't-cares
+  // (filled with 0 / word 0 since they don't contribute to the v4i32 result).
+  MVT GRLenVT = Subtarget.getGRLenVT();
+  SDValue IdxVec = DAG.getBuildVector(
+      MVT::v8i32, DL,
+      {DAG.getConstant(0, DL, GRLenVT), DAG.getConstant(2, DL, GRLenVT),
+       DAG.getConstant(4, DL, GRLenVT), DAG.getConstant(6, DL, GRLenVT),
+       DAG.getConstant(0, DL, GRLenVT), DAG.getConstant(0, DL, GRLenVT),
+       DAG.getConstant(0, DL, GRLenVT), DAG.getConstant(0, DL, GRLenVT)});
+
+  SDValue Perm = DAG.getNode(LoongArchISD::XVPERM, DL, MVT::v8i32, InI32, IdxVec);
+
+  // The low 128 bits hold <d0_lo, d1_lo, d2_lo, d3_lo> = the truncation result.
+  return DAG.getExtractSubvector(DL, ResVT, Perm, 0);
 }
 
 SDValue LoongArchTargetLowering::lowerBITREVERSE(SDValue Op,
